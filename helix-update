@@ -361,7 +361,7 @@ def grammar_licenses(specs, sources, stage, env, warnings):
         if not any(is_license(Path(p)) for p in notices):
             warnings.append(f"Grammar {name}: no license text collected; inspect metadata.")
         records.append(dict(name=name, source=spec, commit=actual, notices=notices, metadata=metadata))
-    (stage / "licenses/GRAMMARS.json").write_text(json.dumps(records, indent=2) + "\n")
+    (stage / "licenses/GRAMMARS.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
 
 
 def rust_licenses(stage, env, warnings):
@@ -395,7 +395,7 @@ def rust_licenses(stage, env, warnings):
         if not any(is_license(Path(p)) or p == pkg.get("license_file") for p in notices) and not own:
             warnings.append(f"Rust {label}: no notice/license file collected; declared {pkg.get('license')}.")
         records.append(dict(name=pkg["name"], version=pkg["version"], source=pkg.get("source"), repository=pkg.get("repository"), license=pkg.get("license"), license_file=pkg.get("license_file"), notices=notices, notice_directory=str(dest.relative_to(stage)), workspace_license="LICENSE" if own else None))
-    (stage / "licenses/RUST_DEPENDENCIES.json").write_text(json.dumps(records, indent=2) + "\n")
+    (stage / "licenses/RUST_DEPENDENCIES.json").write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
     print(f"Cargo packages inventoried: {len(records)}", flush=True)
 
 
@@ -422,14 +422,14 @@ def write_profile(stage, config):
     (stage / "README.md").write_text(readme, encoding="utf-8")
     (stage / "README.txt").unlink(missing_ok=True)
     info = stage / "BUILD_INFO.txt"
-    lines = [line for line in info.read_text().splitlines() if not line.startswith("Configuration: ")]
-    info.write_text("\n".join(lines + [f"Configuration: {CONFIG_REVISION}"]) + "\n")
+    lines = [line for line in info.read_text(encoding="utf-8").splitlines() if not line.startswith("Configuration: ")]
+    info.write_text("\n".join(lines + [f"Configuration: {CONFIG_REVISION}"]) + "\n", encoding="utf-8")
 
 
 def refresh_profile():
     # The binary, grammars and license inventory remain exactly as built.
     check_keymap()
-    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text())
+    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
         work = Path(tmp)
         stage = work / "package"
@@ -484,7 +484,7 @@ def merge_macos(intel, arm, output):
             with tarfile.open(archive, "r:gz") as tar:
                 tar.extractall(extract, filter="data")
             payload = extract / "helix"
-            info = (payload / "BUILD_INFO.txt").read_text().splitlines()
+            info = (payload / "BUILD_INFO.txt").read_text(encoding="utf-8").splitlines()
             if f"Platform: Darwin {label}" not in info or f"Grammars: {len(GRAMMARS)}" not in info:
                 raise RuntimeError(f"Unexpected macOS architecture/profile: {archive}")
             identities.append([line for line in info if line.startswith(("Commit: ", "Configuration: "))])
@@ -528,7 +528,7 @@ def main():
         parser.error("--commit requires a full 40-character Git commit hash")
     upstream = args.commit or run("git", "ls-remote", "--exit-code", URL, "HEAD", env=env, capture=True).split()[0]
     info = PACKAGE / "BUILD_INFO.txt"
-    current = info.read_text().splitlines() if info.is_file() else []
+    current = info.read_text(encoding="utf-8").splitlines() if info.is_file() else []
     ready = f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current and ARCHIVE.is_file() and (PACKAGE / ("INSTALL.cmd" if WINDOWS else "INSTALL.sh")).is_file()
     print(f"Upstream: {upstream}\nProfile: {len(GRAMMARS)} grammars", flush=True)
     if ready:
@@ -553,7 +553,7 @@ def main():
     run("git", "fetch", "origin", upstream, cwd=SOURCE, env=env)
     run("git", "checkout", "--detach", upstream, cwd=SOURCE, env=env)
     check_keymap()
-    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text())
+    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text(encoding="utf-8"))
     specs = {g["name"]: g for g in upstream_config["grammar"]}
     missing = set(GRAMMARS) - specs.keys()
     if missing:
@@ -575,7 +575,7 @@ def main():
             env["LOCALAPPDATA"] = str(work / "cache")
         conf = work / "config/helix"
         conf.mkdir(parents=True)
-        (conf / "languages.toml").write_text(config)
+        (conf / "languages.toml").write_text(config, encoding="utf-8")
         (conf / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
         run("cargo", "build", "--release", "--locked", "-p", "helix-term", cwd=SOURCE, env=env)
         hx = SOURCE / "target/release" / EXE
@@ -601,8 +601,8 @@ def main():
         warnings = []
         grammar_licenses(specs, grammars / "sources", stage, env, warnings)
         rust_licenses(stage, env, warnings)
-        (stage / "LICENSE_REVIEW.txt").write_text("Automated inventory only, not a completed redistribution audit.\nRust graph is not an exact binary SBOM; embedded notices and source obligations require review.\nCorresponding Helix source: https://github.com/helix-editor/helix/tree/" + upstream + "\n\n" + "\n".join(warnings) + "\n")
-        (stage / "BUILD_INFO.txt").write_text(f"Commit: {upstream}\nVersion: {version}\nGrammars: {len(GRAMMARS)}\nProfile: science\nPlatform: {SYSTEM} {ARCH}\n")
+        (stage / "LICENSE_REVIEW.txt").write_text("Automated inventory only, not a completed redistribution audit.\nRust graph is not an exact binary SBOM; embedded notices and source obligations require review.\nCorresponding Helix source: https://github.com/helix-editor/helix/tree/" + upstream + "\n\n" + "\n".join(warnings) + "\n", encoding="utf-8")
+        (stage / "BUILD_INFO.txt").write_text(f"Commit: {upstream}\nVersion: {version}\nGrammars: {len(GRAMMARS)}\nProfile: science\nPlatform: {SYSTEM} {ARCH}\n", encoding="utf-8")
         write_profile(stage, config)
         # Test the packaged runtime alone, not the grammar build directory.
         env.pop("HELIX_RUNTIME", None)
