@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Build and package Helix for scientific and engineering work (Linux)."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+URL = "https://github.com/helix-editor/helix.git"
+ROOT = Path.home() / "helix-build"
+SOURCE = ROOT / "source"
+PACKAGE = ROOT / "helix"
+ARCHIVE = ROOT / "helix-linux-x86_64.tar.gz"
+
+# Tree-sitter grammar names, not language names.
+GRAMMARS = """
+python r julia matlab fortran
+c cpp rust zig go
+bash powershell batch awk lua vim
+markdown markdown_inline latex bibtex typst rst
+json yaml toml xml ini csv requirements
+html css javascript typescript jinja2
+sql
+gitcommit gitignore git-config gitattributes git-rebase diff
+make cmake dockerfile
+openscad glsl
+regex comment rust-format-args
+""".split()
+
+DEFAULT_CONFIG = """theme = "onedark-science"
+
+[editor]
+
+# Open files: "never", "multiple", "always"
+bufferline = "multiple"
+
+# Line numbers: "absolute", "relative"
+line-number = "absolute"
+
+# Highlight current line
+cursorline = true
+
+# Color indicator for Normal, Insert and Select modes
+color-modes = true
+
+# Mouse support
+mouse = true
+
+# Format on save: true, false
+auto-format = false
+
+# Keep diagnostics in the margin; show one message at the cursor.
+end-of-line-diagnostics = "disable"
+
+# Vertical line at column 80
+rulers = [80]
+
+# Popup borders: "none", "popup", "menu", "all"
+popup-border = "all"
+
+
+[editor.cursor-shape]
+
+# Shapes: "block", "bar", "underline", "hidden"
+normal = "block"
+insert = "bar"
+select = "underline"
+
+
+[editor.indent-guides]
+
+# Show indentation guides: true, false
+render = true
+
+# Characters: "│", "╎", "┆", "┊"
+character = "│"
+
+
+[editor.whitespace.render]
+
+# Values: "none", "all"
+tab = "all"
+space = "none"
+newline = "none"
+
+
+# Optional: show hidden files in file picker
+# [editor.file-picker]
+# hidden = false
+
+
+# Optional: word completion from open buffers
+# Available in this development build
+# Default trigger-length = 7
+[editor.word-completion]
+trigger-length = 3
+
+[editor.inline-diagnostics]
+cursor-line = "warning"
+other-lines = "disable"
+max-diagnostics = 1
+
+[editor.lsp]
+display-inlay-hints = false
+display-messages = false
+display-progress-messages = false
+auto-signature-help = true
+display-signature-help-docs = false
+
+# Additional keys, not assigned in the upstream default keymap.
+# F5/F8 read the saved file. F6/F7 edit the buffer, without saving it.
+[keys.normal]
+F5 = ':sh ruff check --isolated --no-cache --no-fix --no-fix-only --preview --select E,F,W,N,I --line-length 80 --output-format concise --exit-zero -- "%{buffer_name}"'
+F6 = ["select_all", ":pipe ruff check --isolated --no-cache --preview --select E,F,W,N,I --line-length 80 --fix-only --no-unsafe-fixes --quiet - 2>/dev/null", "collapse_selection"]
+F7 = ":format"
+F8 = ':sh ruff format --isolated --no-cache --line-length 80 --diff -- "%{buffer_name}" 2>&1 || echo End of formatter output'
+"""
+
+PYTHON_CONFIG = """
+[[language]]
+name = "python"
+auto-format = false
+code-actions-on-save = []
+language-servers = [
+    { name = "jedi", only-features = ["completion", "signature-help", "hover", "goto-definition", "goto-reference", "document-symbols", "workspace-symbols", "rename-symbol"] },
+    { name = "ruff", only-features = ["diagnostics", "pull-diagnostics"] }
+]
+formatter = { command = "ruff", args = ["format", "--isolated", "--no-cache", "--line-length", "80", "-"] }
+
+[language-server.ruff.config.settings]
+configurationPreference = "editorOnly"
+lineLength = 80
+
+[language-server.ruff.config.settings.lint]
+select = ["F821", "F823"]
+preview = false
+"""
+
+SCIENCE_THEME = """inherits = "onedark"
+
+# Keep diagnostic gutter colours, but remove editing-area decoration.
+"diagnostic" = {}
+"diagnostic.error" = {}
+"diagnostic.warning" = {}
+"diagnostic.info" = {}
+"diagnostic.hint" = {}
+"diagnostic.unnecessary" = {}
+"diagnostic.deprecated" = {}
+"""
+
+README = """# Helix – Scientific and Engineering profile (Linux x86_64)
+
+## Installation
+
+Extract the complete archive, open the helix directory and run:
+
+    sh INSTALL.sh
+
+Open a new terminal and test:
+
+    hx --version
+    hx --health python
+
+The installer automatically detects an existing global installation of this
+distribution in /opt/helix and updates it with sudo. Otherwise it installs
+or updates for the current user without sudo. A failed or cancelled global
+update does not fall back to a user installation. Git and Rust are not needed.
+
+To explicitly install globally (also when no global installation exists):
+
+    sh INSTALL.sh --global
+
+A successful global installation removes recognized local installations of
+this distribution for the current user, not installations managed by other
+package managers. Individual settings are preserved. To restore the supplied
+settings for the current user, use:
+
+    sh INSTALL.sh --reset-config
+
+Runtime is replaced, not merged. The program and runtime are installed in
+~/.local/share/helix for a user installation or /opt/helix for a global one.
+The launcher is placed in ~/.local/bin or /usr/local/bin respectively.
+Configuration is stored separately in the user's Helix configuration directory.
+
+## Recommended Python tools (Linux, Windows, macOS)
+
+With Python and pipx already installed:
+
+    pipx install jedi-language-server
+    pipx install ruff
+
+If already installed, use pipx upgrade jedi-language-server and pipx upgrade ruff.
+If needed, run pipx ensurepath and open a new terminal.
+
+    hx --health python
+
+Jedi provides code completion, function signatures, documentation and navigation.
+Ruff provides syntax diagnostics, undefined-name checks and manual linting,
+fixing and formatting. No other Python language server is required.
+Launch Helix from the appropriate active virtual environment when working on a
+Python project. Verify that Jedi resolves its packages; project environments
+may need separate Jedi configuration.
+
+## Editor configuration
+
+The standard Helix keymap and tutor are preserved. The following extra keys
+are available in Normal mode. Use the Python-specific commands on Python files.
+
+    F5      Check the saved file (read-only, detailed linting)
+    F6      Apply Ruff safe lint fixes to the current buffer (not saved)
+    F7      Format the current buffer (:format; Python uses Ruff)
+    F8      Preview formatting of the saved file (read-only diff)
+
+F5/F8 read the version on disk, not unsaved changes. They use the shell and
+expect ordinary file names (e.g. analysis.py or data analysis.py; avoid shell
+metacharacters in file names). F6 selects the whole buffer and can change it;
+use u to undo. Errors on the fix pipeline stop the replacement; the terminal
+commands below show full error details. F6 uses a Linux/macOS shell redirect;
+a Windows build using cmd.exe needs 2>NUL instead of 2>/dev/null.
+On macOS, Fn may be needed for function keys. Terminal/OS bindings can intercept keys.
+
+Standard shortcuts:
+
+    ]d       Next diagnostic
+    [d       Previous diagnostic
+    Space d  Document diagnostics
+    Space k  Documentation (hover)
+
+The gutter shows live diagnostics. A short message appears at the current line
+in Normal mode. No automatic formatting, lint fixes or type checking on save.
+
+## Equivalent commands inside Helix
+
+The extra keys above are shortcuts for the following commands in Normal mode.
+F5 (check the saved file):
+
+    :sh ruff check --isolated --no-cache --no-fix --no-fix-only --preview --select E,F,W,N,I --line-length 80 --output-format concise --exit-zero -- "%{buffer_name}"
+
+F6 (apply safe fixes to the buffer): first select the entire document with `%`,
+then run the following command and collapse the selection with `;` if desired:
+
+    :pipe ruff check --isolated --no-cache --preview --select E,F,W,N,I --line-length 80 --fix-only --no-unsafe-fixes --quiet - 2>/dev/null
+
+F7 (format the buffer):
+
+    :format
+
+F8 (preview formatting of the saved file):
+
+    :sh ruff format --isolated --no-cache --line-length 80 --diff -- "%{buffer_name}" 2>&1 || echo End of formatter output
+
+The F6 command uses a POSIX shell redirection, as described above.
+
+## Equivalent terminal commands
+
+    ruff check --isolated --no-cache --no-fix --no-fix-only --preview --select E,F,W,N,I --line-length 80 script.py
+    ruff check --isolated --no-cache --preview --select E,F,W,N,I --line-length 80 --fix --no-unsafe-fixes script.py
+    ruff format --isolated --no-cache --line-length 80 --diff script.py
+    ruff format --isolated --no-cache --line-length 80 script.py
+
+The explicit profile uses pycodestyle, Pyflakes, naming and import rules,
+including preview whitespace rules. Formatting is separate from lint fixes.
+Not every diagnostic has an automatic fix. Ruff's safe fixes can still change
+source code (e.g. remove unused imports); review the changes as needed.
+These commands do not prescribe any order of operations.
+
+## Redistribution
+
+See LICENSE_REVIEW.txt and the recorded upstream source revisions before
+public redistribution. The automated inventory is not a full legal audit.
+"""
+
+CONFIG_REVISION = 4
+
+
+INSTALLER = '#!/bin/sh\n# Install or update the unpacked Helix science distribution (Linux/macOS).\nset -eu\n\nsrc=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nlocal_prefix="$HOME/.local/share/helix"\nlocal_bin="$HOME/.local/bin/hx"\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nglobal_prefix=/opt/helix\nglobal_bin=/usr/local/bin/hx\nmode=auto\nreset=false\n\nfor arg in "$@"; do\n    case "$arg" in\n        --global) mode=global ;;\n        --reset-config) reset=true ;;\n        -h|--help)\n            printf \'%s\\n\' \'Usage: sh INSTALL.sh [--global] [--reset-config]\' \\\n                \'Default: update our existing global installation; otherwise install/update for this user.\' \\\n                \'--global: install/update globally, then remove our recognized local installation.\' \\\n                \'--reset-config: replace config.toml and languages.toml for the current user.\'\n            exit 0 ;;\n        *) echo "Unknown option: $arg" >&2; exit 1 ;;\n    esac\ndone\ncase "$(uname -s)" in Linux|Darwin) ;; *) echo \'Linux/macOS only.\' >&2; exit 1 ;; esac\n[ "$(id -u)" != 0 ] || { echo \'Run as your normal user; the installer invokes sudo if needed.\' >&2; exit 1; }\nfor file in hx config.toml languages.toml BUILD_INFO.txt; do\n    [ -f "$src/$file" ] || { echo "Missing $file. Extract the complete archive." >&2; exit 1; }\ndone\n[ -d "$src/runtime/grammars" ] || { echo \'Missing runtime/grammars.\' >&2; exit 1; }\n\n# Only manage this distribution, not packages owned by other installers.\nmanaged() {\n    [ ! -L "$1" ] && [ -x "$1/hx" ] &&\n        grep -Fqx \'Profile: science\' "$1/BUILD_INFO.txt" 2>/dev/null\n}\nwrapper() {\n    [ -f "$1" ] && [ ! -L "$1" ] &&\n        grep -Fq "$2" "$1" 2>/dev/null\n}\n# The previous system installer had no marker in its wrapper.\nglobal_launcher() {\n    wrapper "$global_bin" \'exec /opt/helix/hx "$@"\' ||\n    wrapper "$global_bin" \'Helix science global launcher\' ||\n    { [ -L "$global_bin" ] && [ "$(readlink "$global_bin")" = "$global_prefix/hx" ]; }\n}\nlocal_managed=false\nlegacy_local=false\nif managed "$local_prefix" && wrapper "$local_bin" \'Helix science user launcher\'; then\n    local_managed=true\nelif [ -f "$local_bin" ] && [ ! -L "$local_bin" ] && [ -x "$local_bin" ] &&\n     [ ! -L "$cfg/runtime" ] && [ -d "$cfg/runtime/grammars" ] && [ -d "$cfg/runtime/themes" ] &&\n     "$local_bin" --version 2>/dev/null | grep -q \'^helix \'; then\n    # Recognize the layout used by our older installer; never remove a package-manager symlink.\n    legacy_local=true\nfi\n\nif managed "$global_prefix"; then\n    mode=global\nelif [ -e "$global_prefix" ] || [ -L "$global_prefix" ]; then\n    echo "Unrecognized installation at $global_prefix. No files changed." >&2; exit 1\nelse\n    # Do not silently shadow a distribution/Homebrew-managed installation.\n    for other in "$global_bin" /usr/bin/hx /opt/homebrew/bin/hx; do\n        if [ -e "$other" ] || [ -L "$other" ]; then\n            echo "Existing Helix not managed by this installer: $other. Use its own package manager." >&2\n            exit 1\n        fi\n    done\nfi\n\n# Validate the supplied executable before changing any existing installation.\n"$src/hx" --version\n\nif [ "$mode" = global ]; then\n    if { [ -e "$global_bin" ] || [ -L "$global_bin" ]; } && ! global_launcher; then\n        echo "Unrecognized launcher: $global_bin. No files changed." >&2; exit 1\n    fi\n    echo \'Installing/updating global Helix (administrator authorization required).\'\n    # Install into a root-owned temporary directory; restore previous files on failure.\n    sudo sh -s -- "$src" <<\'ROOT\'\nset -eu\nsrc=$1\nprefix=/opt/helix\nbin=/usr/local/bin/hx\nmkdir -p /opt /usr/local/bin\nwork=$(mktemp -d /opt/.helix-install.XXXXXX)\nlaunch=$(mktemp /usr/local/bin/.hx-install.XXXXXX)\ncommitted=false\nold=false\nnew=false\ncleanup() {\n    if [ "$committed" = false ]; then\n        if [ "$new" = true ]; then rm -rf "$prefix"; fi\n        if [ "$old" = true ]; then mv "$work/previous" "$prefix"; fi\n    fi\n    rm -f "$launch"\n    rm -rf "$work"\n}\ntrap cleanup EXIT\ntrap \'exit 1\' HUP INT TERM\nmkdir "$work/new"\ncp -R "$src/." "$work/new/"\nif [ -n "$(find "$work/new" -type l -print)" ]; then\n    echo \'Unexpected symbolic links in distribution.\' >&2; exit 1\nfi\nchmod -R u+rwX,go+rX,go-w "$work/new"\nchmod 755 "$work/new/hx"\ncat > "$launch" <<\'LAUNCH\'\n#!/bin/sh\n# Helix science global launcher\nset -eu\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    [ -e "$cfg/$f" ] || cp "/opt/helix/$f" "$cfg/$f"\ndone\nexec /opt/helix/hx "$@"\nLAUNCH\nchmod 755 "$launch"\nif [ -e "$prefix" ]; then mv "$prefix" "$work/previous"; old=true; fi\nmv "$work/new" "$prefix"\nnew=true\nmv -f "$launch" "$bin"\ncommitted=true\nROOT\n    "$global_prefix/hx" --version\n    # Remove only recognized local copies, and only after global installation succeeds.\n    if [ "$local_managed" = true ]; then\n        rm -f "$local_bin"\n        rm -rf "$local_prefix"\n    elif [ "$legacy_local" = true ]; then\n        rm -f "$local_bin"\n        rm -rf "$cfg/runtime"\n    elif [ -e "$local_bin" ] || [ -L "$local_bin" ]; then\n        echo "Unrecognized local launcher left unchanged: $local_bin" >&2\n    fi\n    prefix=$global_prefix\n    if [ -d "$cfg/runtime" ]; then echo "Note: existing user runtime may override the global runtime: $cfg/runtime"; fi\nelse\n    if { [ -e "$local_prefix" ] || [ -L "$local_prefix" ]; } && [ "$local_managed" = false ]; then\n        echo "Unrecognized directory: $local_prefix. No files changed." >&2; exit 1\n    fi\n    if { [ -e "$local_bin" ] || [ -L "$local_bin" ]; } && [ "$local_managed" = false ] && [ "$legacy_local" = false ]; then\n        echo "Unrecognized launcher: $local_bin. No files changed." >&2; exit 1\n    fi\n    echo \'Installing/updating Helix for the current user.\'\n    mkdir -p "$HOME/.local/share" "$HOME/.local/bin"\n    work=$(mktemp -d "$HOME/.local/share/.helix-install.XXXXXX")\n    launch=$(mktemp "$HOME/.local/bin/.hx-install.XXXXXX")\n    committed=false\n    old=false\n    new=false\n    cleanup() {\n        if [ "$committed" = false ]; then\n            if [ "$new" = true ]; then rm -rf "$local_prefix"; fi\n            if [ "$old" = true ]; then mv "$work/previous" "$local_prefix"; fi\n        fi\n        rm -f "$launch"\n        rm -rf "$work"\n    }\n    trap cleanup EXIT\n    trap \'exit 1\' HUP INT TERM\n    mkdir "$work/new"\n    cp -R "$src/." "$work/new/"\n    chmod 755 "$work/new/hx"\n    cat > "$launch" <<\'LAUNCH\'\n#!/bin/sh\n# Helix science user launcher\nset -eu\nprefix="$HOME/.local/share/helix"\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    [ -e "$cfg/$f" ] || cp "$prefix/$f" "$cfg/$f"\ndone\nexec "$prefix/hx" "$@"\nLAUNCH\n    chmod 755 "$launch"\n    if [ -e "$local_prefix" ]; then mv "$local_prefix" "$work/previous"; old=true; fi\n    mv "$work/new" "$local_prefix"\n    new=true\n    mv -f "$launch" "$local_bin"\n    committed=true\n    "$local_prefix/hx" --version\n    if [ "$legacy_local" = true ]; then rm -rf "$cfg/runtime"; fi\n    prefix=$local_prefix\n    path_line=\'export PATH="$HOME/.local/bin:$PATH"\'\n    add_path() { [ -f "$1" ] && grep -Fqx "$path_line" "$1" && return 0; printf \'\\n%s\\n\' "$path_line" >> "$1"; }\n    case ":$PATH:" in\n        *":$HOME/.local/bin:"*) ;;\n        *) case "${SHELL##*/}" in\n            bash) add_path "$HOME/.bashrc"; if [ -f "$HOME/.bash_profile" ]; then add_path "$HOME/.bash_profile"; elif [ -f "$HOME/.bash_login" ]; then add_path "$HOME/.bash_login"; else add_path "$HOME/.profile"; fi ;;\n            zsh) add_path "${ZDOTDIR:-$HOME}/.zshrc" ;;\n            *) echo "Add $HOME/.local/bin to PATH." ;;\n        esac ;;\n    esac\nfi\n\n# Keep personal settings on update; allow an explicit reset for the current user.\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    if [ "$reset" = true ] || [ ! -e "$cfg/$f" ]; then\n        cp "$prefix/$f" "$cfg/$f"\n    fi\ndone\nprintf \'\\nInstallation complete: %s\\nOpen a new terminal if PATH changed.\\nTest: hx --version\\n      hx --health python\\n\' "$prefix"\n'
+
+
+def run(*args, cwd=None, env=None, capture=False):
+    return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip() if capture else subprocess.run(
+        args, cwd=cwd, env=env, check=True
+    )
+
+
+def check_keymap():
+    # Do not silently override an upstream binding in future versions.
+    keymap = (SOURCE / "helix-term/src/keymap/default.rs").read_text(encoding="utf-8")
+    conflicts = [key for key in ("F5", "F6", "F7", "F8") if f'"{key}"' in keymap]
+    if conflicts:
+        raise RuntimeError(f"Upstream keymap now uses: {', '.join(conflicts)}")
+
+
+def language_config(upstream):
+    """Select parsers and extend the existing GIS file associations."""
+    text = "use-grammars = { only = " + json.dumps(GRAMMARS) + " }\n"
+    additions = {"json": ["geojson", "topojson", "geojsonl", "ipynb"],
+                 "xml": ["gpx", "kml", "gml", "osm", "qgs", "qlr", "vrt", "sld", "svg"]}
+    for name, extensions in additions.items():
+        language = next(lang for lang in upstream["language"] if lang["name"] == name)
+        types = language["file-types"] + [ext for ext in extensions if ext not in language["file-types"]]
+        items = [json.dumps(t) if isinstance(t, str) else "{ glob = " + json.dumps(t["glob"]) + " }" for t in types]
+        text += f'\n[[language]]\nname = "{name}"\nfile-types = [\n    ' + ",\n    ".join(items) + "\n]\n"
+    return text + PYTHON_CONFIG
+
+
+def is_notice(path):
+    names = ("license", "licence", "copying", "notice", "copyright", "unlicense", "authors")
+    return path.name.lower().startswith(names) or any(p.lower() in ("licenses", "licences") for p in path.parts[:-1])
+
+
+def is_license(path):
+    return path.name.lower().startswith(("license", "licence", "copying", "unlicense")) or any(p.lower() in ("licenses", "licences") for p in path.parts[:-1])
+
+
+def copy_notices(root, dest, files):
+    found = []
+    for rel in files:
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        src = root / rel
+        if not src.is_file() or src.is_symlink() or not src.resolve().is_relative_to(root.resolve()):
+            continue
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out)
+        found.append(str(rel))
+    return found
+
+
+def grammar_licenses(specs, sources, stage, env, warnings):
+    records = []
+    for name in GRAMMARS:
+        repo = sources / name
+        spec = specs[name]["source"]
+        actual = run("git", "rev-parse", "HEAD", cwd=repo, env=env, capture=True)
+        expected = run("git", "rev-parse", "--verify", spec["rev"].split(":")[-1] + "^{commit}", cwd=repo, env=env, capture=True)
+        if actual != expected:
+            raise RuntimeError(f"Unexpected grammar revision: {name}")
+        files = [Path(p) for p in run("git", "ls-files", "-z", cwd=repo, env=env, capture=True).split("\0") if p]
+        dest = stage / "licenses/grammars" / name
+        notices = copy_notices(repo, dest, (p for p in files if is_notice(p)))
+        # Preserve upstream declarations without inventing missing license text.
+        metadata = copy_notices(repo, dest / "metadata", (p for p in files if p.name in ("Cargo.toml", "package.json", "tree-sitter.json", "README.md")))
+        if not any(is_license(Path(p)) for p in notices):
+            warnings.append(f"Grammar {name}: no license text collected; inspect metadata.")
+        records.append(dict(name=name, source=spec, commit=actual, notices=notices, metadata=metadata))
+    (stage / "licenses/GRAMMARS.json").write_text(json.dumps(records, indent=2) + "\n")
+
+
+def rust_licenses(stage, env, warnings):
+    # Normal and build dependencies, including transitive ones, not dev-only dependencies.
+    host = next(line.split(": ", 1)[1] for line in run("rustc", "-vV", cwd=SOURCE, env=env, capture=True).splitlines() if line.startswith("host: "))
+    data = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host, cwd=SOURCE, env=env, capture=True))
+    packages = {p["id"]: p for p in data["packages"]}
+    nodes = {n["id"]: n for n in data["resolve"]["nodes"]}
+    pending = [p for p in data["workspace_members"] if packages[p]["name"] == "helix-term"]
+    if len(pending) != 1:
+        raise RuntimeError("Cannot find helix-term in Cargo metadata")
+    visited = set()
+    records = []
+    while pending:
+        pkg_id = pending.pop()
+        if pkg_id in visited:
+            continue
+        visited.add(pkg_id)
+        pending.extend(d["pkg"] for d in nodes[pkg_id]["deps"] if any(k.get("kind") != "dev" for k in d["dep_kinds"]))
+        pkg = packages[pkg_id]
+        root = Path(pkg["manifest_path"]).parent
+        label = f'{pkg["name"]}-{pkg["version"]}'
+        dest = stage / "licenses/rust" / f"{len(visited):03d}-{label}"
+        own = pkg_id in data["workspace_members"] and root.resolve().is_relative_to(SOURCE.resolve()) and pkg.get("license") == "MPL-2.0"
+        files = [p.relative_to(root) for p in root.iterdir() if p.is_file() and is_notice(Path(p.name))]
+        for folder in ("LICENSES", "licenses", "LICENCES", "licences"):
+            files.extend(p.relative_to(root) for p in (root / folder).rglob("*") if p.is_file())
+        if pkg.get("license_file"):
+            files.append(Path(pkg["license_file"]))
+        notices = copy_notices(root, dest, sorted(set(files)))
+        if not any(is_license(Path(p)) or p == pkg.get("license_file") for p in notices) and not own:
+            warnings.append(f"Rust {label}: no notice/license file collected; declared {pkg.get('license')}.")
+        records.append(dict(name=pkg["name"], version=pkg["version"], source=pkg.get("source"), repository=pkg.get("repository"), license=pkg.get("license"), license_file=pkg.get("license_file"), notices=notices, notice_directory=str(dest.relative_to(stage)), workspace_license="LICENSE" if own else None))
+    (stage / "licenses/RUST_DEPENDENCIES.json").write_text(json.dumps(records, indent=2) + "\n")
+    print(f"Cargo packages inventoried: {len(records)}", flush=True)
+
+
+def write_profile(stage, config):
+    (stage / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
+    (stage / "languages.toml").write_text(config, encoding="utf-8")
+    (stage / "runtime/themes/onedark-science.toml").write_text(SCIENCE_THEME, encoding="utf-8")
+    (stage / "README.md").write_text(README, encoding="utf-8")
+    (stage / "INSTALL.sh").write_text(INSTALLER, encoding="utf-8")
+    (stage / "INSTALL.sh").chmod(0o755)
+    (stage / "README.txt").unlink(missing_ok=True)
+    info = stage / "BUILD_INFO.txt"
+    lines = [line for line in info.read_text().splitlines() if not line.startswith("Configuration: ")]
+    info.write_text("\n".join(lines + [f"Configuration: {CONFIG_REVISION}"]) + "\n")
+
+
+def refresh_profile():
+    # The binary, grammars and license inventory remain exactly as built.
+    check_keymap()
+    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text())
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
+        work = Path(tmp)
+        stage = work / "package"
+        shutil.copytree(PACKAGE, stage)
+        write_profile(stage, language_config(upstream_config))
+        publish(stage, work)
+    print(f"Configuration and archive updated: {PACKAGE}")
+    print("Existing installation unchanged.")
+
+
+def publish(stage, work):
+    """Replace the previous output only after the new archive is complete."""
+    archive = work / ARCHIVE.name
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(stage, arcname="helix")
+    old = work / "previous-package"
+    if PACKAGE.exists():
+        PACKAGE.rename(old)
+    try:
+        stage.rename(PACKAGE)
+        archive.replace(ARCHIVE)
+    except OSError:
+        if PACKAGE.exists():
+            PACKAGE.rename(stage)
+        if old.exists():
+            old.rename(PACKAGE)
+        raise
+    print(f"Archive: {ARCHIVE} ({ARCHIVE.stat().st_size / 1024**2:.1f} MiB)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="check upstream HEAD without building")
+    args = parser.parse_args()
+    if os.uname().sysname != "Linux" or os.uname().machine != "x86_64":
+        parser.error("This script targets Linux x86_64")
+    if os.geteuid() == 0:
+        parser.error("Run as a normal user, not root")
+
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.pop("CARGO_MANIFEST_DIR", None)
+    upstream = run("git", "ls-remote", "--exit-code", URL, "HEAD", env=env, capture=True).split()[0]
+    info = PACKAGE / "BUILD_INFO.txt"
+    current = info.read_text().splitlines() if info.is_file() else []
+    ready = f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current and ARCHIVE.is_file() and (PACKAGE / "INSTALL.sh").is_file()
+    print(f"Upstream: {upstream}\nProfile: {len(GRAMMARS)} grammars", flush=True)
+    if ready:
+        if f"Configuration: {CONFIG_REVISION}" in current:
+            print(f"Already built: {PACKAGE}")
+            return
+        if SOURCE.is_dir() and run("git", "rev-parse", "HEAD", cwd=SOURCE, env=env, capture=True) == upstream:
+            if args.check:
+                print("Configuration update needed (no compilation)")
+                return
+            refresh_profile()
+            return
+    if args.check:
+        print("New build needed")
+        return
+
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if not SOURCE.exists():
+        run("git", "clone", "--no-checkout", URL, str(SOURCE), env=env)
+    elif run("git", "remote", "get-url", "origin", cwd=SOURCE, env=env, capture=True) != URL:
+        raise RuntimeError(f"Unexpected repository: {SOURCE}")
+    run("git", "fetch", "origin", upstream, cwd=SOURCE, env=env)
+    run("git", "checkout", "--detach", upstream, cwd=SOURCE, env=env)
+    check_keymap()
+    upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text())
+    specs = {g["name"]: g for g in upstream_config["grammar"]}
+    missing = set(GRAMMARS) - specs.keys()
+    if missing:
+        raise RuntimeError(f"Unknown upstream grammars: {', '.join(sorted(missing))}")
+    config = language_config(upstream_config)
+
+    # Fresh grammar workspace on every build; persistent Cargo target for later commits.
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
+        work = Path(tmp)
+        for key, name in (("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state")):
+            env[key] = str(work / name)
+        env.pop("HELIX_DEFAULT_RUNTIME", None)
+        env.pop("CARGO_BUILD_TARGET", None)
+        env["HELIX_RUNTIME"] = str(SOURCE / "runtime")
+        env["HELIX_DISABLE_AUTO_GRAMMAR_BUILD"] = "1"
+        env["CARGO_TARGET_DIR"] = str(SOURCE / "target")
+        conf = work / "config/helix"
+        conf.mkdir(parents=True)
+        (conf / "languages.toml").write_text(config)
+        (conf / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
+        run("cargo", "build", "--release", "--locked", "-p", "helix-term", cwd=SOURCE, env=env)
+        hx = SOURCE / "target/release/hx"
+        version = run(str(hx), "--version", env=env, capture=True)
+        print(version, flush=True)
+        strict = ["--strict"] if "--strict" in run(str(hx), "--help", env=env, capture=True) else []
+        run(str(hx), "--grammar", "fetch", *strict, cwd=SOURCE, env=env)
+        run(str(hx), "--grammar", "build", *strict, cwd=SOURCE, env=env)
+        grammars = conf / "runtime/grammars"
+        actual = {p.stem for p in grammars.glob("*.so")}
+        if actual != set(GRAMMARS):
+            raise RuntimeError(f"Unexpected grammar set: missing={sorted(set(GRAMMARS)-actual)}, extra={sorted(actual-set(GRAMMARS))}")
+
+        stage = work / "package"
+        stage.mkdir()
+        shutil.copy2(hx, stage / "hx")
+        shutil.copy2(SOURCE / "LICENSE", stage / "LICENSE")
+        shutil.copytree(SOURCE / "runtime", stage / "runtime", ignore=lambda path, names: {"grammars"} if Path(path) == SOURCE / "runtime" else set())
+        dest = stage / "runtime/grammars"
+        dest.mkdir()
+        for name in GRAMMARS:
+            shutil.copy2(grammars / f"{name}.so", dest)
+        warnings = []
+        grammar_licenses(specs, grammars / "sources", stage, env, warnings)
+        rust_licenses(stage, env, warnings)
+        (stage / "LICENSE_REVIEW.txt").write_text("Automated inventory only, not a completed redistribution audit.\nRust graph is not an exact binary SBOM; embedded notices and source obligations require review.\nCorresponding Helix source: https://github.com/helix-editor/helix/tree/" + upstream + "\n\n" + "\n".join(warnings) + "\n")
+        (stage / "BUILD_INFO.txt").write_text(f"Commit: {upstream}\nVersion: {version}\nGrammars: {len(GRAMMARS)}\nProfile: science\n")
+        write_profile(stage, config)
+        # Test the packaged runtime alone, not the grammar build directory.
+        env.pop("HELIX_RUNTIME", None)
+        env["XDG_CONFIG_HOME"] = str(work / "test-config")
+        test = work / "test-config/helix"
+        test.mkdir(parents=True)
+        shutil.copy2(stage / "config.toml", test)
+        shutil.copy2(stage / "languages.toml", test)
+        for lang in ("python", "markdown", "toml", "rust", "lua", "json", "xml"):
+            health = run(str(stage / "hx"), "--health", lang, cwd=work, env=env, capture=True)
+            if not any("Tree-sitter parser:" in line and "✓" in line for line in health.splitlines()):
+                raise RuntimeError(f"Grammar test failed: {lang}\n{health}")
+        publish(stage, work)
+    print(f"Build ready: {PACKAGE}\nLicense warnings: {len(warnings)}", flush=True)
+    print("Existing installation unchanged.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Error: {error}")
