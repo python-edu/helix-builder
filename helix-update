@@ -444,7 +444,7 @@ def publish(stage, work):
     """Replace the previous output only after the new archive is complete."""
     archive = work / ARCHIVE.name
     if WINDOWS:
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
             for path in sorted(stage.rglob("*")):
                 z.write(path, (Path("helix") / path.relative_to(stage)).as_posix())
     else:
