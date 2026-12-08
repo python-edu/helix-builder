@@ -1,0 +1,88 @@
+name: Build Helix for Windows and macOS
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full Helix upstream commit from Linux BUILD_INFO.txt'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  native-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            name: windows
+            archive: helix-windows-x86_64.zip
+          - runner: macos-15-intel
+            name: macos-intel
+            archive: helix-macos-x86_64.tar.gz
+          - runner: macos-15
+            name: macos-arm
+            archive: helix-macos-aarch64.tar.gz
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build native distribution
+        shell: bash
+        env:
+          HELIX_COMMIT: ${{ inputs.commit }}
+        run: python helix-update --commit "$HELIX_COMMIT"
+      - name: Smoke-test Windows user installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:HELIX_INSTALL_NO_PAUSE = '1'
+          & "$HOME/helix-build/helix/INSTALL.cmd"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:LOCALAPPDATA/Programs/Helix/bin/hx.cmd" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:LOCALAPPDATA/Programs/Helix/bin/hx.cmd" --health python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test macOS user installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          sh "$HOME/helix-build/helix/INSTALL.sh"
+          "$HOME/.local/bin/hx" --version
+          "$HOME/.local/bin/hx" --health python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          retention-days: 1
+          path: ~/helix-build/${{ matrix.archive }}
+          if-no-files-found: error
+  packages:
+    needs: native-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: output
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-intel
+          path: macos-intel
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm
+          path: macos-arm
+      - name: Package both macOS architectures
+        run: python helix-update --merge-macos macos-intel/helix-macos-x86_64.tar.gz macos-arm/helix-macos-aarch64.tar.gz output/helix-macos.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helix-windows-and-macos
+          retention-days: 1
+          path: output/*
+          if-no-files-found: error

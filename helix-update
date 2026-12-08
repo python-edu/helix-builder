@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Build and package Helix for scientific and engineering work (Linux)."""
+"""Build and package Helix for scientific and engineering work (native Linux, Windows, macOS)."""
 
 import argparse
 import json
 import os
+import platform
+import re
+import zipfile
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,7 +19,12 @@ URL = "https://github.com/helix-editor/helix.git"
 ROOT = Path.home() / "helix-build"
 SOURCE = ROOT / "source"
 PACKAGE = ROOT / "helix"
-ARCHIVE = ROOT / "helix-linux-x86_64.tar.gz"
+SYSTEM = platform.system()
+ARCH = {"AMD64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(platform.machine(), platform.machine())
+WINDOWS = SYSTEM == "Windows"
+EXE = "hx.exe" if WINDOWS else "hx"
+GRAMMAR_EXT = {"Linux": ".so", "Windows": ".dll", "Darwin": ".dylib"}.get(SYSTEM, "")
+ARCHIVE = ROOT / ({"Linux": f"helix-linux-{ARCH}.tar.gz", "Windows": f"helix-windows-{ARCH}.zip", "Darwin": f"helix-macos-{ARCH}.tar.gz"}.get(SYSTEM, "unsupported"))
 
 # Tree-sitter grammar names, not language names.
 GRAMMARS = """
@@ -276,14 +284,17 @@ See LICENSE_REVIEW.txt and the recorded upstream source revisions before
 public redistribution. The automated inventory is not a full legal audit.
 """
 
-CONFIG_REVISION = 4
+CONFIG_REVISION = 5
 
 
 INSTALLER = '#!/bin/sh\n# Install or update the unpacked Helix science distribution (Linux/macOS).\nset -eu\n\nsrc=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nlocal_prefix="$HOME/.local/share/helix"\nlocal_bin="$HOME/.local/bin/hx"\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nglobal_prefix=/opt/helix\nglobal_bin=/usr/local/bin/hx\nmode=auto\nreset=false\n\nfor arg in "$@"; do\n    case "$arg" in\n        --global) mode=global ;;\n        --reset-config) reset=true ;;\n        -h|--help)\n            printf \'%s\\n\' \'Usage: sh INSTALL.sh [--global] [--reset-config]\' \\\n                \'Default: update our existing global installation; otherwise install/update for this user.\' \\\n                \'--global: install/update globally, then remove our recognized local installation.\' \\\n                \'--reset-config: replace config.toml and languages.toml for the current user.\'\n            exit 0 ;;\n        *) echo "Unknown option: $arg" >&2; exit 1 ;;\n    esac\ndone\ncase "$(uname -s)" in Linux|Darwin) ;; *) echo \'Linux/macOS only.\' >&2; exit 1 ;; esac\n[ "$(id -u)" != 0 ] || { echo \'Run as your normal user; the installer invokes sudo if needed.\' >&2; exit 1; }\nfor file in hx config.toml languages.toml BUILD_INFO.txt; do\n    [ -f "$src/$file" ] || { echo "Missing $file. Extract the complete archive." >&2; exit 1; }\ndone\n[ -d "$src/runtime/grammars" ] || { echo \'Missing runtime/grammars.\' >&2; exit 1; }\n\n# Only manage this distribution, not packages owned by other installers.\nmanaged() {\n    [ ! -L "$1" ] && [ -x "$1/hx" ] &&\n        grep -Fqx \'Profile: science\' "$1/BUILD_INFO.txt" 2>/dev/null\n}\nwrapper() {\n    [ -f "$1" ] && [ ! -L "$1" ] &&\n        grep -Fq "$2" "$1" 2>/dev/null\n}\n# The previous system installer had no marker in its wrapper.\nglobal_launcher() {\n    wrapper "$global_bin" \'exec /opt/helix/hx "$@"\' ||\n    wrapper "$global_bin" \'Helix science global launcher\' ||\n    { [ -L "$global_bin" ] && [ "$(readlink "$global_bin")" = "$global_prefix/hx" ]; }\n}\nlocal_managed=false\nlegacy_local=false\nif managed "$local_prefix" && wrapper "$local_bin" \'Helix science user launcher\'; then\n    local_managed=true\nelif [ -f "$local_bin" ] && [ ! -L "$local_bin" ] && [ -x "$local_bin" ] &&\n     [ ! -L "$cfg/runtime" ] && [ -d "$cfg/runtime/grammars" ] && [ -d "$cfg/runtime/themes" ] &&\n     "$local_bin" --version 2>/dev/null | grep -q \'^helix \'; then\n    # Recognize the layout used by our older installer; never remove a package-manager symlink.\n    legacy_local=true\nfi\n\nif managed "$global_prefix"; then\n    mode=global\nelif [ -e "$global_prefix" ] || [ -L "$global_prefix" ]; then\n    echo "Unrecognized installation at $global_prefix. No files changed." >&2; exit 1\nelse\n    # Do not silently shadow a distribution/Homebrew-managed installation.\n    for other in "$global_bin" /usr/bin/hx /opt/homebrew/bin/hx; do\n        if [ -e "$other" ] || [ -L "$other" ]; then\n            echo "Existing Helix not managed by this installer: $other. Use its own package manager." >&2\n            exit 1\n        fi\n    done\nfi\n\n# Validate the supplied executable before changing any existing installation.\n"$src/hx" --version\n\nif [ "$mode" = global ]; then\n    if { [ -e "$global_bin" ] || [ -L "$global_bin" ]; } && ! global_launcher; then\n        echo "Unrecognized launcher: $global_bin. No files changed." >&2; exit 1\n    fi\n    echo \'Installing/updating global Helix (administrator authorization required).\'\n    # Install into a root-owned temporary directory; restore previous files on failure.\n    sudo sh -s -- "$src" <<\'ROOT\'\nset -eu\nsrc=$1\nprefix=/opt/helix\nbin=/usr/local/bin/hx\nmkdir -p /opt /usr/local/bin\nwork=$(mktemp -d /opt/.helix-install.XXXXXX)\nlaunch=$(mktemp /usr/local/bin/.hx-install.XXXXXX)\ncommitted=false\nold=false\nnew=false\ncleanup() {\n    if [ "$committed" = false ]; then\n        if [ "$new" = true ]; then rm -rf "$prefix"; fi\n        if [ "$old" = true ]; then mv "$work/previous" "$prefix"; fi\n    fi\n    rm -f "$launch"\n    rm -rf "$work"\n}\ntrap cleanup EXIT\ntrap \'exit 1\' HUP INT TERM\nmkdir "$work/new"\ncp -R "$src/." "$work/new/"\nif [ -n "$(find "$work/new" -type l -print)" ]; then\n    echo \'Unexpected symbolic links in distribution.\' >&2; exit 1\nfi\nchmod -R u+rwX,go+rX,go-w "$work/new"\nchmod 755 "$work/new/hx"\ncat > "$launch" <<\'LAUNCH\'\n#!/bin/sh\n# Helix science global launcher\nset -eu\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    [ -e "$cfg/$f" ] || cp "/opt/helix/$f" "$cfg/$f"\ndone\nexec /opt/helix/hx "$@"\nLAUNCH\nchmod 755 "$launch"\nif [ -e "$prefix" ]; then mv "$prefix" "$work/previous"; old=true; fi\nmv "$work/new" "$prefix"\nnew=true\nmv -f "$launch" "$bin"\ncommitted=true\nROOT\n    "$global_prefix/hx" --version\n    # Remove only recognized local copies, and only after global installation succeeds.\n    if [ "$local_managed" = true ]; then\n        rm -f "$local_bin"\n        rm -rf "$local_prefix"\n    elif [ "$legacy_local" = true ]; then\n        rm -f "$local_bin"\n        rm -rf "$cfg/runtime"\n    elif [ -e "$local_bin" ] || [ -L "$local_bin" ]; then\n        echo "Unrecognized local launcher left unchanged: $local_bin" >&2\n    fi\n    prefix=$global_prefix\n    if [ -d "$cfg/runtime" ]; then echo "Note: existing user runtime may override the global runtime: $cfg/runtime"; fi\nelse\n    if { [ -e "$local_prefix" ] || [ -L "$local_prefix" ]; } && [ "$local_managed" = false ]; then\n        echo "Unrecognized directory: $local_prefix. No files changed." >&2; exit 1\n    fi\n    if { [ -e "$local_bin" ] || [ -L "$local_bin" ]; } && [ "$local_managed" = false ] && [ "$legacy_local" = false ]; then\n        echo "Unrecognized launcher: $local_bin. No files changed." >&2; exit 1\n    fi\n    echo \'Installing/updating Helix for the current user.\'\n    mkdir -p "$HOME/.local/share" "$HOME/.local/bin"\n    work=$(mktemp -d "$HOME/.local/share/.helix-install.XXXXXX")\n    launch=$(mktemp "$HOME/.local/bin/.hx-install.XXXXXX")\n    committed=false\n    old=false\n    new=false\n    cleanup() {\n        if [ "$committed" = false ]; then\n            if [ "$new" = true ]; then rm -rf "$local_prefix"; fi\n            if [ "$old" = true ]; then mv "$work/previous" "$local_prefix"; fi\n        fi\n        rm -f "$launch"\n        rm -rf "$work"\n    }\n    trap cleanup EXIT\n    trap \'exit 1\' HUP INT TERM\n    mkdir "$work/new"\n    cp -R "$src/." "$work/new/"\n    chmod 755 "$work/new/hx"\n    cat > "$launch" <<\'LAUNCH\'\n#!/bin/sh\n# Helix science user launcher\nset -eu\nprefix="$HOME/.local/share/helix"\ncfg="${XDG_CONFIG_HOME:-$HOME/.config}/helix"\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    [ -e "$cfg/$f" ] || cp "$prefix/$f" "$cfg/$f"\ndone\nexec "$prefix/hx" "$@"\nLAUNCH\n    chmod 755 "$launch"\n    if [ -e "$local_prefix" ]; then mv "$local_prefix" "$work/previous"; old=true; fi\n    mv "$work/new" "$local_prefix"\n    new=true\n    mv -f "$launch" "$local_bin"\n    committed=true\n    "$local_prefix/hx" --version\n    if [ "$legacy_local" = true ]; then rm -rf "$cfg/runtime"; fi\n    prefix=$local_prefix\n    path_line=\'export PATH="$HOME/.local/bin:$PATH"\'\n    add_path() { [ -f "$1" ] && grep -Fqx "$path_line" "$1" && return 0; printf \'\\n%s\\n\' "$path_line" >> "$1"; }\n    case ":$PATH:" in\n        *":$HOME/.local/bin:"*) ;;\n        *) case "${SHELL##*/}" in\n            bash) add_path "$HOME/.bashrc"; if [ -f "$HOME/.bash_profile" ]; then add_path "$HOME/.bash_profile"; elif [ -f "$HOME/.bash_login" ]; then add_path "$HOME/.bash_login"; else add_path "$HOME/.profile"; fi ;;\n            zsh) add_path "${ZDOTDIR:-$HOME}/.zshrc" ;;\n            *) echo "Add $HOME/.local/bin to PATH." ;;\n        esac ;;\n    esac\nfi\n\n# Keep personal settings on update; allow an explicit reset for the current user.\nmkdir -p "$cfg"\nfor f in config.toml languages.toml; do\n    if [ "$reset" = true ] || [ ! -e "$cfg/$f" ]; then\n        cp "$prefix/$f" "$cfg/$f"\n    fi\ndone\nprintf \'\\nInstallation complete: %s\\nOpen a new terminal if PATH changed.\\nTest: hx --version\\n      hx --health python\\n\' "$prefix"\n'
 
 
+WINDOWS_CMD = '@echo off\nsetlocal\nset "ARGS="\n:args\nif "%~1"=="" goto run\nif "%~1"=="--global" (set "ARGS=%ARGS% -Global") else if "%~1"=="--reset-config" (set "ARGS=%ARGS% -ResetConfig") else if "%~1"=="--help" (set "ARGS=%ARGS% -Help") else if "%~1"=="-h" (set "ARGS=%ARGS% -Help") else (echo Unknown option: %~1 & exit /b 1)\nshift\ngoto args\n:run\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0INSTALL.ps1" %ARGS%\nset "RC=%ERRORLEVEL%"\nif not defined HELIX_INSTALL_NO_PAUSE pause\nexit /b %RC%\n'
+WINDOWS_PS = 'param([switch]$Global, [switch]$ResetConfig, [switch]$Elevated, [switch]$Help)\n$ErrorActionPreference = \'Stop\'\n$src = $PSScriptRoot\n$local = Join-Path $env:LOCALAPPDATA \'Programs\\Helix\'\n$system = Join-Path $env:ProgramFiles \'Helix\'\n$cfg = Join-Path $env:APPDATA \'helix\'\nfunction Managed($dir) {\n    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }\n    if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }\n    (Test-Path -LiteralPath (Join-Path $dir \'hx.exe\')) -and\n    (Test-Path -LiteralPath (Join-Path $dir \'BUILD_INFO.txt\')) -and\n    ((Get-Content -LiteralPath (Join-Path $dir \'BUILD_INFO.txt\')) -contains \'Profile: science\')\n}\nfunction PathEntry($dir, $scope, $remove = $false) {\n    $entries = @(([string][Environment]::GetEnvironmentVariable(\'Path\', $scope)) -split \';\' | Where-Object { $_ -and $_.TrimEnd(\'\\\') -ne $dir.TrimEnd(\'\\\') })\n    if (-not $remove) { $entries = @($dir) + $entries }\n    [Environment]::SetEnvironmentVariable(\'Path\', ($entries -join \';\'), $scope)\n}\nfunction Admin {\n    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())\n    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n}\nfunction Install($dest, $scope) {\n    if ((Test-Path -LiteralPath $dest) -and -not (Managed $dest)) { throw "Unrecognized installation: $dest" }\n    $parent = Split-Path -Parent $dest\n    New-Item -ItemType Directory -Force -Path $parent | Out-Null\n    $work = Join-Path $parent (\'.helix-install-\' + [guid]::NewGuid().ToString(\'N\'))\n    $new = Join-Path $work \'new\'; $old = Join-Path $work \'old\'\n    $saved = $false; $placed = $false; $ok = $false\n    try {\n        New-Item -ItemType Directory -Path $new | Out-Null\n        Get-ChildItem -LiteralPath $src -Force | Copy-Item -Destination $new -Recurse -Force\n        # Put only the launcher on PATH. The executable loads its sibling runtime.\n        New-Item -ItemType Directory -Path (Join-Path $new \'bin\') -Force | Out-Null\n        @\'\n@echo off\nsetlocal\nif not exist "%APPDATA%\\helix" mkdir "%APPDATA%\\helix"\nif not exist "%APPDATA%\\helix\\config.toml" copy /Y "%~dp0..\\config.toml" "%APPDATA%\\helix\\config.toml" >nul\nif not exist "%APPDATA%\\helix\\languages.toml" copy /Y "%~dp0..\\languages.toml" "%APPDATA%\\helix\\languages.toml" >nul\n"%~dp0..\\hx.exe" %*\nexit /b %errorlevel%\n\'@ | Set-Content -LiteralPath (Join-Path $new \'bin\\hx.cmd\') -Encoding Ascii\n        if (Test-Path -LiteralPath $dest) { Move-Item -LiteralPath $dest -Destination $old; $saved = $true }\n        Move-Item -LiteralPath $new -Destination $dest; $placed = $true\n        & (Join-Path $dest \'hx.exe\') --version\n        if ($LASTEXITCODE -ne 0) { throw \'Installed executable failed\' }\n        PathEntry (Join-Path $dest \'bin\') $scope\n        $ok = $true\n    } finally {\n        if (-not $ok) {\n            if ($placed) { Remove-Item -LiteralPath $dest -Recurse -Force }\n            if ($saved) { Move-Item -LiteralPath $old -Destination $dest }\n        }\n        if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }\n    }\n}\ntry {\n    if ($Help) { Write-Host \'INSTALL.cmd [--global] [--reset-config] [--help]\'; exit 0 }\n    foreach ($f in @(\'hx.exe\',\'config.toml\',\'languages.toml\',\'BUILD_INFO.txt\',\'runtime\\grammars\')) {\n        if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "Missing $f. Extract the complete ZIP first." }\n    }\n    if ($Elevated) {\n        if (-not (Admin)) { throw \'Administrator authorization required\' }\n        Install $system \'Machine\'; exit 0\n    }\n    & (Join-Path $src \'hx.exe\') --version\n    if ($LASTEXITCODE -ne 0) { throw \'Executable test failed\' }\n    if ((Test-Path -LiteralPath $system) -and -not (Managed $system)) { throw "Unrecognized global installation: $system" }\n    $useGlobal = $Global -or (Managed $system)\n    $legacy = Join-Path $env:USERPROFILE \'.local\\bin\\hx.exe\'\n    foreach ($command in @(Get-Command hx -CommandType Application -All -ErrorAction SilentlyContinue)) {\n        $path = $command.Source\n        if (((Managed $system) -and $path.StartsWith($system + \'\\\', [StringComparison]::OrdinalIgnoreCase)) -or\n            ((Managed $local) -and $path.StartsWith($local + \'\\\', [StringComparison]::OrdinalIgnoreCase)) -or\n            ($path -eq $legacy)) { continue }\n        throw "Existing Helix not managed by this installer: $path. Use its own package manager."\n    }\n    if ($useGlobal) {\n        if (Admin) { Install $system \'Machine\' }\n        else {\n            $arg = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $PSCommandPath + \'" -Elevated\'\n            $p = Start-Process -FilePath \'powershell.exe\' -ArgumentList $arg -Verb RunAs -Wait -PassThru\n            if ($p.ExitCode -ne 0) { throw \'Global installation failed or was cancelled; no user installation created.\' }\n        }\n        if (-not (Managed $system)) { throw \'Global installation was not verified\' }\n        if (Managed $local) {\n            PathEntry (Join-Path $local \'bin\') \'User\' $true\n            Remove-Item -LiteralPath $local -Recurse -Force\n        }\n        $dest = $system\n    } else { Install $local \'User\'; $dest = $local }\n    # Recognize the exact old course build, not arbitrary package-manager copies.\n    $legacy = Join-Path $env:USERPROFILE \'.local\\bin\\hx.exe\'\n    if (Test-Path -LiteralPath $legacy -PathType Leaf) {\n        $item = Get-Item -LiteralPath $legacy\n        if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {\n            $version = & $legacy --version\n            if ($LASTEXITCODE -eq 0 -and $version -match \'^helix .*\\(872b2402\\)\') {\n                Remove-Item -LiteralPath $legacy -Force\n                $runtime = Join-Path $cfg \'runtime\'\n                if ((Test-Path -LiteralPath (Join-Path $runtime \'grammars\')) -and (Test-Path -LiteralPath (Join-Path $runtime \'themes\')) -and -not ((Get-Item -LiteralPath $runtime -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { Remove-Item -LiteralPath $runtime -Recurse -Force }\n            } else { Write-Warning "Unrecognized local Helix left unchanged: $legacy" }\n        }\n    }\n    New-Item -ItemType Directory -Force -Path $cfg | Out-Null\n    foreach ($f in @(\'config.toml\',\'languages.toml\')) {\n        $out = Join-Path $cfg $f\n        if ($ResetConfig -or -not (Test-Path -LiteralPath $out)) { Copy-Item -LiteralPath (Join-Path $dest $f) -Destination $out -Force }\n    }\n    Write-Host "Installation complete: $dest. Open a new terminal; test hx --version and hx --health python."\n    exit 0\n} catch { Write-Error -ErrorAction Continue $_; exit 1 }\n'
+
 def run(*args, cwd=None, env=None, capture=False):
-    return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip() if capture else subprocess.run(
+    return subprocess.check_output(args, cwd=cwd, env=env, encoding="utf-8", errors="replace").strip() if capture else subprocess.run(
         args, cwd=cwd, env=env, check=True
     )
 
@@ -389,12 +400,26 @@ def rust_licenses(stage, env, warnings):
 
 
 def write_profile(stage, config):
-    (stage / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
+    editor = DEFAULT_CONFIG.replace("2>/dev/null", "2>NUL") if WINDOWS else DEFAULT_CONFIG
+    (stage / "config.toml").write_text(editor, encoding="utf-8")
     (stage / "languages.toml").write_text(config, encoding="utf-8")
     (stage / "runtime/themes/onedark-science.toml").write_text(SCIENCE_THEME, encoding="utf-8")
-    (stage / "README.md").write_text(README, encoding="utf-8")
-    (stage / "INSTALL.sh").write_text(INSTALLER, encoding="utf-8")
-    (stage / "INSTALL.sh").chmod(0o755)
+    readme = README.replace("(Linux x86_64)", f"({SYSTEM} {ARCH})")
+    if WINDOWS:
+        readme = readme.replace("sh INSTALL.sh", ".\\INSTALL.cmd")
+        readme = readme.replace("Extract the complete archive, open the helix directory and run:", "Extract All in File Explorer, open the extracted helix directory and double-click INSTALL.cmd (or run in PowerShell):")
+        readme = readme.replace("in /opt/helix and updates it with sudo", "in Program Files and updates it with administrator authorization (UAC)")
+        readme = readme.replace("without sudo", "without administrator rights")
+        readme = readme.replace("~/.local/share/helix for a user installation or /opt/helix for a global one.\nThe launcher is placed in ~/.local/bin or /usr/local/bin respectively.", "%LOCALAPPDATA%/Programs/Helix for a user installation or %ProgramFiles%/Helix for a global one.\nThe corresponding bin directory is added to User or Machine PATH.")
+        readme = readme.replace("Configuration is stored separately in the user's Helix configuration directory.", "Configuration is stored separately in %APPDATA%/helix.")
+        readme = readme.replace("F6 uses a Linux/macOS shell redirect;\na Windows build using cmd.exe needs 2>NUL instead of 2>/dev/null.", "F6 uses the Windows cmd.exe shell redirect 2>NUL.")
+        readme = readme.replace("2>/dev/null", "2>NUL").replace("The F6 command uses a POSIX shell redirection, as described above.", "The F6 command uses the Windows shell redirection.")
+        (stage / "INSTALL.cmd").write_bytes(WINDOWS_CMD.replace("\n", "\r\n").encode("ascii"))
+        (stage / "INSTALL.ps1").write_bytes(WINDOWS_PS.replace("\n", "\r\n").encode("ascii"))
+    else:
+        (stage / "INSTALL.sh").write_text(INSTALLER, encoding="utf-8")
+        (stage / "INSTALL.sh").chmod(0o755)
+    (stage / "README.md").write_text(readme, encoding="utf-8")
     (stage / "README.txt").unlink(missing_ok=True)
     info = stage / "BUILD_INFO.txt"
     lines = [line for line in info.read_text().splitlines() if not line.startswith("Configuration: ")]
@@ -418,8 +443,13 @@ def refresh_profile():
 def publish(stage, work):
     """Replace the previous output only after the new archive is complete."""
     archive = work / ARCHIVE.name
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(stage, arcname="helix")
+    if WINDOWS:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+            for path in sorted(stage.rglob("*")):
+                z.write(path, (Path("helix") / path.relative_to(stage)).as_posix())
+    else:
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(stage, arcname="helix")
     old = work / "previous-package"
     if PACKAGE.exists():
         PACKAGE.rename(old)
@@ -435,22 +465,71 @@ def publish(stage, work):
     print(f"Archive: {ARCHIVE} ({ARCHIVE.stat().st_size / 1024**2:.1f} MiB)")
 
 
+MAC_DISPATCH = '#!/bin/sh\nset -eu\nsrc=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\ncase "$(uname -s)" in Darwin) ;; *) echo \'This archive is for macOS.\' >&2; exit 1 ;; esac\n# Under Rosetta, uname can report x86_64 on an Apple Silicon Mac.\nif [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then\n    machine=arm64\nelse\n    machine=$(uname -m)\nfi\ncase "$machine" in arm64|x86_64) exec sh "$src/$machine/INSTALL.sh" "$@" ;; *) echo "Unsupported architecture: $machine" >&2; exit 1 ;; esac\n'
+MAC_README = '# Helix – Scientific and Engineering profile (macOS)\n\nExtract the complete archive, open the `helix` directory in Terminal and run:\n\n```sh\nsh INSTALL.sh\n```\n\nThe installer selects Intel or Apple Silicon automatically. It updates an existing managed global installation with sudo, otherwise installs or updates for the current user. Use `--global` to request a global installation and `--reset-config` to restore supplied settings. Open a new terminal and run `hx --version` and `hx --health python`.\n\nFor the full editor configuration, Jedi and Ruff instructions, keyboard shortcuts and licenses, see the README in the selected architecture directory. Both builds use the same Helix commit and 49 grammars. Neither has been Apple-notarized; macOS security prompts may require review. Do not disable system security protections.\n\n'
+
+def merge_macos(intel, arm, output):
+    """Make one macOS archive; do not merge binary files or drop licenses."""
+    if output in (intel, arm):
+        raise RuntimeError("Output must differ from the input archives")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="helix-macos-", dir=output.parent) as tmp:
+        work = Path(tmp)
+        stage = work / "helix"
+        stage.mkdir()
+        identities = []
+        for archive, arch, label in ((intel, "x86_64", "x86_64"), (arm, "arm64", "aarch64")):
+            extract = work / arch
+            extract.mkdir()
+            with tarfile.open(archive, "r:gz") as tar:
+                tar.extractall(extract, filter="data")
+            payload = extract / "helix"
+            info = (payload / "BUILD_INFO.txt").read_text().splitlines()
+            if f"Platform: Darwin {label}" not in info or f"Grammars: {len(GRAMMARS)}" not in info:
+                raise RuntimeError(f"Unexpected macOS architecture/profile: {archive}")
+            identities.append([line for line in info if line.startswith(("Commit: ", "Configuration: "))])
+            if not (payload / "hx").is_file() or not (payload / "INSTALL.sh").is_file():
+                raise RuntimeError(f"Incomplete archive: {archive}")
+            payload.rename(stage / arch)
+        if identities[0] != identities[1] or len(identities[0]) != 2:
+            raise RuntimeError("The macOS builds must share a commit and configuration revision")
+        launcher = stage / "INSTALL.sh"
+        launcher.write_text(MAC_DISPATCH, encoding="utf-8")
+        launcher.chmod(0o755)
+        (stage / "README.md").write_text(MAC_README, encoding="utf-8")
+        packed = work / "macos.tar.gz"
+        with tarfile.open(packed, "w:gz") as tar:
+            tar.add(stage, arcname="helix")
+        packed.replace(output)
+    print(f"Archive: {output}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="check upstream HEAD without building")
+    parser.add_argument("--commit", help="build a specific full upstream commit on this platform")
+    parser.add_argument("--merge-macos", nargs=3, metavar=("INTEL_TAR", "ARM_TAR", "OUTPUT_TAR"), help="combine two native macOS builds into one archive")
     args = parser.parse_args()
-    if os.uname().sysname != "Linux" or os.uname().machine != "x86_64":
-        parser.error("This script targets Linux x86_64")
-    if os.geteuid() == 0:
+    if args.merge_macos:
+        merge_macos(*(Path(p).resolve() for p in args.merge_macos))
+        return
+    if (SYSTEM, ARCH) not in {("Linux", "x86_64"), ("Windows", "x86_64"), ("Darwin", "x86_64"), ("Darwin", "aarch64")}:
+        parser.error("Unsupported native build platform")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
         parser.error("Run as a normal user, not root")
 
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.autocrlf"
+    env["GIT_CONFIG_VALUE_0"] = "false"
     env.pop("CARGO_MANIFEST_DIR", None)
-    upstream = run("git", "ls-remote", "--exit-code", URL, "HEAD", env=env, capture=True).split()[0]
+    if args.commit and not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        parser.error("--commit requires a full 40-character Git commit hash")
+    upstream = args.commit or run("git", "ls-remote", "--exit-code", URL, "HEAD", env=env, capture=True).split()[0]
     info = PACKAGE / "BUILD_INFO.txt"
     current = info.read_text().splitlines() if info.is_file() else []
-    ready = f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current and ARCHIVE.is_file() and (PACKAGE / "INSTALL.sh").is_file()
+    ready = f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current and ARCHIVE.is_file() and (PACKAGE / ("INSTALL.cmd" if WINDOWS else "INSTALL.sh")).is_file()
     print(f"Upstream: {upstream}\nProfile: {len(GRAMMARS)} grammars", flush=True)
     if ready:
         if f"Configuration: {CONFIG_REVISION}" in current:
@@ -491,46 +570,51 @@ def main():
         env["HELIX_RUNTIME"] = str(SOURCE / "runtime")
         env["HELIX_DISABLE_AUTO_GRAMMAR_BUILD"] = "1"
         env["CARGO_TARGET_DIR"] = str(SOURCE / "target")
+        if WINDOWS:
+            env["APPDATA"] = str(work / "config")
+            env["LOCALAPPDATA"] = str(work / "cache")
         conf = work / "config/helix"
         conf.mkdir(parents=True)
         (conf / "languages.toml").write_text(config)
         (conf / "config.toml").write_text(DEFAULT_CONFIG, encoding="utf-8")
         run("cargo", "build", "--release", "--locked", "-p", "helix-term", cwd=SOURCE, env=env)
-        hx = SOURCE / "target/release/hx"
+        hx = SOURCE / "target/release" / EXE
         version = run(str(hx), "--version", env=env, capture=True)
         print(version, flush=True)
         strict = ["--strict"] if "--strict" in run(str(hx), "--help", env=env, capture=True) else []
         run(str(hx), "--grammar", "fetch", *strict, cwd=SOURCE, env=env)
         run(str(hx), "--grammar", "build", *strict, cwd=SOURCE, env=env)
         grammars = conf / "runtime/grammars"
-        actual = {p.stem for p in grammars.glob("*.so")}
+        actual = {p.stem for p in grammars.glob("*" + GRAMMAR_EXT)}
         if actual != set(GRAMMARS):
             raise RuntimeError(f"Unexpected grammar set: missing={sorted(set(GRAMMARS)-actual)}, extra={sorted(actual-set(GRAMMARS))}")
 
         stage = work / "package"
         stage.mkdir()
-        shutil.copy2(hx, stage / "hx")
+        shutil.copy2(hx, stage / EXE)
         shutil.copy2(SOURCE / "LICENSE", stage / "LICENSE")
         shutil.copytree(SOURCE / "runtime", stage / "runtime", ignore=lambda path, names: {"grammars"} if Path(path) == SOURCE / "runtime" else set())
         dest = stage / "runtime/grammars"
         dest.mkdir()
         for name in GRAMMARS:
-            shutil.copy2(grammars / f"{name}.so", dest)
+            shutil.copy2(grammars / f"{name}{GRAMMAR_EXT}", dest)
         warnings = []
         grammar_licenses(specs, grammars / "sources", stage, env, warnings)
         rust_licenses(stage, env, warnings)
         (stage / "LICENSE_REVIEW.txt").write_text("Automated inventory only, not a completed redistribution audit.\nRust graph is not an exact binary SBOM; embedded notices and source obligations require review.\nCorresponding Helix source: https://github.com/helix-editor/helix/tree/" + upstream + "\n\n" + "\n".join(warnings) + "\n")
-        (stage / "BUILD_INFO.txt").write_text(f"Commit: {upstream}\nVersion: {version}\nGrammars: {len(GRAMMARS)}\nProfile: science\n")
+        (stage / "BUILD_INFO.txt").write_text(f"Commit: {upstream}\nVersion: {version}\nGrammars: {len(GRAMMARS)}\nProfile: science\nPlatform: {SYSTEM} {ARCH}\n")
         write_profile(stage, config)
         # Test the packaged runtime alone, not the grammar build directory.
         env.pop("HELIX_RUNTIME", None)
         env["XDG_CONFIG_HOME"] = str(work / "test-config")
+        if WINDOWS:
+            env["APPDATA"] = str(work / "test-config")
         test = work / "test-config/helix"
         test.mkdir(parents=True)
         shutil.copy2(stage / "config.toml", test)
         shutil.copy2(stage / "languages.toml", test)
         for lang in ("python", "markdown", "toml", "rust", "lua", "json", "xml"):
-            health = run(str(stage / "hx"), "--health", lang, cwd=work, env=env, capture=True)
+            health = run(str(stage / EXE), "--health", lang, cwd=work, env=env, capture=True)
             if not any("Tree-sitter parser:" in line and "✓" in line for line in health.splitlines()):
                 raise RuntimeError(f"Grammar test failed: {lang}\n{health}")
         publish(stage, work)
