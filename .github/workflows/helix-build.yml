@@ -1,4 +1,5 @@
 name: Build Helix for Windows and macOS
+run-name: Helix build ${{ inputs.request_id || 'manual' }}
 on:
   workflow_dispatch:
     inputs:
@@ -6,6 +7,11 @@ on:
         description: 'Full Helix upstream commit from Linux BUILD_INFO.txt'
         required: true
         type: string
+      request_id:
+        description: 'Unique local build request (optional for manual runs)'
+        required: false
+        type: string
+        default: ''
       platform:
         description: 'Platforms to build'
         type: choice

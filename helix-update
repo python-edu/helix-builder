@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import gzip
 import os
 import platform
 import re
@@ -14,6 +15,8 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import time
+import uuid
 
 URL = "https://github.com/helix-editor/helix.git"
 ROOT = Path.home() / "helix-build"
@@ -426,7 +429,7 @@ def write_profile(stage, config):
     info.write_text("\n".join(lines + [f"Configuration: {CONFIG_REVISION}"]) + "\n", encoding="utf-8")
 
 
-def refresh_profile():
+def refresh_profile(output_dir=None):
     # The binary, grammars and license inventory remain exactly as built.
     check_keymap()
     upstream_config = tomllib.loads((SOURCE / "languages.toml").read_text(encoding="utf-8"))
@@ -435,12 +438,12 @@ def refresh_profile():
         stage = work / "package"
         shutil.copytree(PACKAGE, stage)
         write_profile(stage, language_config(upstream_config))
-        publish(stage, work)
-    print(f"Configuration and archive updated: {PACKAGE}")
+        publish(stage, work, output_dir)
+    print(f"Configuration and archive updated: {output_dir / PACKAGE.name if output_dir else PACKAGE}")
     print("Existing installation unchanged.")
 
 
-def publish(stage, work):
+def publish(stage, work, output_dir=None):
     """Replace the previous output only after the new archive is complete."""
     archive = work / ARCHIVE.name
     if WINDOWS:
@@ -450,6 +453,11 @@ def publish(stage, work):
     else:
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(stage, arcname="helix")
+    if output_dir is not None:
+        stage.rename(output_dir / PACKAGE.name)
+        archive.rename(output_dir / ARCHIVE.name)
+        print(f"Staged: {ARCHIVE.name} ({(output_dir / ARCHIVE.name).stat().st_size / 1024**2:.1f} MiB)")
+        return
     old = work / "previous-package"
     if PACKAGE.exists():
         PACKAGE.rename(old)
@@ -504,10 +512,226 @@ def merge_macos(intel, arm, output):
     print(f"Archive: {output}")
 
 
+# The Linux controller uses the same native builder as the GitHub workers.
+# --commit is reserved for an individual native build (including CI).
+BUILDER_REPO = "python-edu/helix-builder"
+WORKFLOW = "helix-build.yml"
+REMOTE_ARCHIVES = {
+    "windows": "helix-windows-x86_64.zip",
+    "macos": "helix-macos.tar.gz",
+}
+
+
+def verify_archive(path, upstream, target):
+    """Check complete compression streams, metadata and the actual grammar set."""
+    layouts = {
+        "linux": [("helix", "Linux x86_64", "hx", ".so", "INSTALL.sh")],
+        "windows": [("helix", "Windows x86_64", "hx.exe", ".dll", "INSTALL.cmd")],
+        "macos": [("helix/x86_64", "Darwin x86_64", "hx", ".dylib", "INSTALL.sh"),
+                  ("helix/arm64", "Darwin aarch64", "hx", ".dylib", "INSTALL.sh")],
+    }
+
+    def check(files, read):
+        for prefix, platform_name, exe, suffix, installer in layouts[target]:
+            info = read(f"{prefix}/BUILD_INFO.txt").decode("utf-8").splitlines()
+            expected = {f"Commit: {upstream}", f"Grammars: {len(GRAMMARS)}",
+                        "Profile: science", f"Configuration: {CONFIG_REVISION}"}
+            if not expected.issubset(info):
+                raise ValueError(f"different commit, grammar count, profile or configuration: {prefix}")
+            platforms = [line for line in info if line.startswith("Platform: ")]
+            # Older Linux packages did not record Platform.
+            if platforms != [f"Platform: {platform_name}"] and not (target == "linux" and not platforms):
+                raise ValueError(f"unexpected platform: {prefix}")
+            if not any(line.startswith("Version: helix ") for line in info):
+                raise ValueError(f"missing version: {prefix}")
+            required = [exe, installer, "README.md", "config.toml", "languages.toml", "LICENSE",
+                        "LICENSE_REVIEW.txt", "runtime/themes/onedark-science.toml"]
+            if target == "windows":
+                required.append("INSTALL.ps1")
+            for name in required:
+                if f"{prefix}/{name}" not in files:
+                    raise ValueError(f"missing {prefix}/{name}")
+            grammar_prefix = f"{prefix}/runtime/grammars/"
+            actual = {name[len(grammar_prefix):] for name in files
+                      if name.startswith(grammar_prefix) and name.endswith(suffix)}
+            if actual != {name + suffix for name in GRAMMARS}:
+                raise ValueError(f"wrong grammar set: {prefix}")
+        if target == "macos" and not {"helix/INSTALL.sh", "helix/README.md"}.issubset(files):
+            raise ValueError("missing macOS architecture dispatcher or README")
+
+    if target == "windows":
+        with zipfile.ZipFile(path) as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                raise ValueError(f"CRC failure: {bad}")
+            check({item.filename for item in archive.infolist() if not item.is_dir()}, archive.read)
+    else:
+        # tarfile can stop before the gzip checksum; read the entire stream first.
+        with gzip.open(path, "rb") as stream:
+            while stream.read(1024 * 1024):
+                pass
+        with tarfile.open(path, "r:gz") as archive:
+            members = {member.name: member for member in archive.getmembers() if member.isfile()}
+
+            def read(name):
+                with archive.extractfile(members[name]) as stream:
+                    return stream.read()
+
+            check(set(members), read)
+
+
+def archive_status(path, upstream, target):
+    try:
+        verify_archive(path, upstream, target)
+        return True
+    except (OSError, EOFError, ValueError, KeyError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:
+        print(f"{path.name}: update needed ({error})", flush=True)
+        return False
+
+
+def github(*args, capture=False):
+    return run("gh", *args, cwd=ROOT, capture=capture)
+
+
+def github_api(endpoint, *args):
+    return json.loads(github("api", "--method", "GET", f"repos/{BUILDER_REPO}/{endpoint}", *args, capture=True))
+
+
+def remote_preflight():
+    if not shutil.which("gh"):
+        raise RuntimeError("GitHub CLI (gh) is required for Windows/macOS builds")
+    if Path(run("git", "rev-parse", "--show-toplevel", cwd=ROOT, capture=True)).resolve() != ROOT.resolve():
+        raise RuntimeError("The builder repository must be in ~/helix-build")
+    if run("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT, capture=True):
+        raise RuntimeError("Commit and push builder changes before requesting a remote build")
+    run("git", "ls-files", "--error-unmatch", "helix-update", f".github/workflows/{WORKFLOW}", cwd=ROOT, capture=True)
+    local = run("git", "rev-parse", "HEAD", cwd=ROOT, capture=True)
+    remote = github_api("git/ref/heads/main")["object"]["sha"]
+    if local != remote:
+        raise RuntimeError("Local builder differs from GitHub main; synchronize it before building")
+    return local
+
+
+def request_remote(upstream, targets, builder_commit):
+    selected = "all" if len(targets) == 2 else targets[0]
+    request = uuid.uuid4().hex
+    title = f"Helix build {request}"
+    print(f"Requesting GitHub build: {selected} ({upstream[:8]})", flush=True)
+    github("workflow", "run", WORKFLOW, "--repo", BUILDER_REPO, "--ref", "main",
+           "-f", f"commit={upstream}", "-f", f"platform={selected}", "-f", f"request_id={request}")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        result = github_api(f"actions/workflows/{WORKFLOW}/runs", "-f", "event=workflow_dispatch",
+                            "-f", "branch=main", "-f", "per_page=50")
+        matches = [item for item in result["workflow_runs"] if item.get("display_title") == title]
+        if matches:
+            if len(matches) != 1 or matches[0]["head_sha"] != builder_commit:
+                raise RuntimeError(f"Unexpected workflow identity for request {request}; no artifacts removed")
+            run_id = str(matches[0]["id"])
+            print(f"Monitor: https://github.com/{BUILDER_REPO}/actions/runs/{run_id}", flush=True)
+            return run_id
+        time.sleep(3)
+    raise RuntimeError(f"Cannot identify GitHub run for request {request}; check Actions, no artifacts removed")
+
+
+def download_remote(run_id, targets, upstream, work):
+    github("run", "watch", run_id, "--repo", BUILDER_REPO, "--exit-status")
+    artifact = ("helix-windows-and-macos" if len(targets) == 2 else
+                "helix-macos" if targets == ["macos"] else "windows")
+    github("run", "download", run_id, "--repo", BUILDER_REPO, "-n", artifact, "-D", str(work))
+    outputs = []
+    for target in targets:
+        name = REMOTE_ARCHIVES[target]
+        path = work / name
+        verify_archive(path, upstream, target)
+        print(f"Verified: {name}", flush=True)
+        outputs.append((path, ROOT / name))
+    return outputs
+
+
+def publish_outputs(outputs, work):
+    """Commit all staged replacements together; restore old files on a normal failure."""
+    backup = work / "previous"
+    backup.mkdir()
+    saved = []
+    placed = []
+    try:
+        for index, (source, destination) in enumerate(outputs):
+            if destination.exists() or destination.is_symlink():
+                previous = backup / str(index)
+                destination.rename(previous)
+                saved.append((previous, destination))
+            source.rename(destination)
+            placed.append((destination, source))
+    except BaseException:
+        for destination, source in reversed(placed):
+            destination.rename(source)
+        for previous, destination in reversed(saved):
+            previous.rename(destination)
+        raise
+
+
+def delete_remote_artifacts(run_id, targets):
+    allowed = {"windows"} if "windows" in targets else set()
+    if "macos" in targets:
+        allowed.update({"macos-intel", "macos-arm", "helix-macos" if len(targets) == 1 else "helix-windows-and-macos"})
+    try:
+        result = github_api(f"actions/runs/{run_id}/artifacts", "-f", "per_page=100")
+        for artifact in result["artifacts"]:
+            if artifact["name"] in allowed:
+                github("api", "--method", "DELETE", f"repos/{BUILDER_REPO}/actions/artifacts/{artifact['id']}")
+                print(f"Removed GitHub artifact: {artifact['name']}", flush=True)
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
+        raise RuntimeError(f"Local archives are ready, but GitHub artifact cleanup failed for run {run_id}: {error}") from error
+
+
+def update_all(upstream, env, check=False):
+    """Default Linux command: build only stale platforms and publish a coherent set."""
+    linux_archive_ok = archive_status(ARCHIVE, upstream, "linux")
+    linux_needed = not (native_ready(upstream) and linux_archive_ok)
+    if not linux_needed:
+        print(f"Already built: {PACKAGE}", flush=True)
+    else:
+        print("Linux: update needed", flush=True)
+    targets = []
+    for target, name in REMOTE_ARCHIVES.items():
+        if archive_status(ROOT / name, upstream, target):
+            print(f"Already built: {ROOT / name}", flush=True)
+        else:
+            targets.append(target)
+    if check:
+        return
+    if not linux_needed and not targets:
+        print("All three distributions are up to date. No compilation or GitHub Actions run needed.")
+        return
+    builder_commit = remote_preflight() if targets else None
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=ROOT) as tmp:
+        work = Path(tmp)
+        outputs = []
+        if linux_needed:
+            local = work / "linux"
+            local.mkdir()
+            build_native(upstream, env, output_dir=local, repair=not linux_archive_ok)
+            verify_archive(local / ARCHIVE.name, upstream, "linux")
+            outputs.extend([(local / PACKAGE.name, PACKAGE), (local / ARCHIVE.name, ARCHIVE)])
+        run_id = None
+        if targets:
+            run_id = request_remote(upstream, targets, builder_commit)
+            remote = work / "remote"
+            remote.mkdir()
+            outputs.extend(download_remote(run_id, targets, upstream, remote))
+        publish_outputs(outputs, work)
+        print("All three distributions are ready in ~/helix-build.", flush=True)
+        if run_id is not None:
+            delete_remote_artifacts(run_id, targets)
+    print("Existing installation unchanged. No student repository was modified.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="check upstream HEAD without building")
-    parser.add_argument("--commit", help="build a specific full upstream commit on this platform")
+    parser.add_argument("--check", action="store_true", help="check upstream HEAD and local packages without building")
+    parser.add_argument("--commit", help="native build only, at a specific full upstream commit (used by CI)")
     parser.add_argument("--merge-macos", nargs=3, metavar=("INTEL_TAR", "ARM_TAR", "OUTPUT_TAR"), help="combine two native macOS builds into one archive")
     args = parser.parse_args()
     if args.merge_macos:
@@ -527,21 +751,43 @@ def main():
     if args.commit and not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         parser.error("--commit requires a full 40-character Git commit hash")
     upstream = args.commit or run("git", "ls-remote", "--exit-code", URL, "HEAD", env=env, capture=True).split()[0]
+    print(f"Upstream: {upstream}\nProfile: {len(GRAMMARS)} grammars", flush=True)
+    if SYSTEM == "Linux" and not args.commit:
+        update_all(upstream, env, args.check)
+    else:
+        build_native(upstream, env, args.check)
+
+
+def package_matches(upstream):
     info = PACKAGE / "BUILD_INFO.txt"
     current = info.read_text(encoding="utf-8").splitlines() if info.is_file() else []
-    ready = f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current and ARCHIVE.is_file() and (PACKAGE / ("INSTALL.cmd" if WINDOWS else "INSTALL.sh")).is_file()
-    print(f"Upstream: {upstream}\nProfile: {len(GRAMMARS)} grammars", flush=True)
+    grammars = PACKAGE / "runtime/grammars"
+    actual = {p.stem for p in grammars.glob("*" + GRAMMAR_EXT) if p.is_file()}
+    ready = (f"Commit: {upstream}" in current and f"Grammars: {len(GRAMMARS)}" in current
+             and "Profile: science" in current and actual == set(GRAMMARS)
+             and (PACKAGE / EXE).is_file()
+             and (PACKAGE / ("INSTALL.cmd" if WINDOWS else "INSTALL.sh")).is_file())
+    return ready, current
+
+
+def native_ready(upstream):
+    ready, current = package_matches(upstream)
+    return ready and f"Configuration: {CONFIG_REVISION}" in current
+
+
+def build_native(upstream, env, check=False, output_dir=None, repair=False):
+    ready, current = package_matches(upstream)
     if ready:
-        if f"Configuration: {CONFIG_REVISION}" in current:
+        if f"Configuration: {CONFIG_REVISION}" in current and ARCHIVE.is_file() and not repair:
             print(f"Already built: {PACKAGE}")
             return
         if SOURCE.is_dir() and run("git", "rev-parse", "HEAD", cwd=SOURCE, env=env, capture=True) == upstream:
-            if args.check:
-                print("Configuration update needed (no compilation)")
+            if check:
+                print("Configuration or archive update needed (no compilation)")
                 return
-            refresh_profile()
+            refresh_profile(output_dir)
             return
-    if args.check:
+    if check:
         print("New build needed")
         return
 
@@ -617,13 +863,13 @@ def main():
             health = run(str(stage / EXE), "--health", lang, cwd=work, env=env, capture=True)
             if not any("Tree-sitter parser:" in line and "✓" in line for line in health.splitlines()):
                 raise RuntimeError(f"Grammar test failed: {lang}\n{health}")
-        publish(stage, work)
-    print(f"Build ready: {PACKAGE}\nLicense warnings: {len(warnings)}", flush=True)
+        publish(stage, work, output_dir)
+    print(f"Build ready: {output_dir / PACKAGE.name if output_dir else PACKAGE}\nLicense warnings: {len(warnings)}", flush=True)
     print("Existing installation unchanged.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, EOFError, KeyError, tarfile.TarError, zipfile.BadZipFile) as error:
         sys.exit(f"Error: {error}")
