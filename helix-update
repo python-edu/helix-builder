@@ -4,7 +4,6 @@
 import argparse
 import json
 import gzip
-import filecmp
 import os
 import platform
 import re
@@ -781,7 +780,7 @@ def github_api(endpoint, *args):
     return json.loads(github("api", "--method", "GET", f"repos/{BUILDER_REPO}/{endpoint}", *args, capture=True))
 
 
-def synchronized_repo(directory, expected_repo, allow_builder_change=False):
+def synchronized_repo(directory, expected_repo, allow_builder_change=False, allow_download_change=False):
     if Path(run("git", "rev-parse", "--show-toplevel", cwd=directory, capture=True)).resolve() != directory.resolve():
         raise RuntimeError(f"Expected Git repository: {directory}")
     origin = run("git", "remote", "get-url", "origin", cwd=directory, capture=True)
@@ -795,8 +794,15 @@ def synchronized_repo(directory, expected_repo, allow_builder_change=False):
     if run("git", "branch", "--show-current", cwd=directory, capture=True) != "main":
         raise RuntimeError(f"Expected main branch in {directory}")
     changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=directory, text=True).splitlines()
-    if changes and not (allow_builder_change and all(line in {" M helix-update", "M  helix-update", "MM helix-update"} for line in changes)):
-        raise RuntimeError(f"Tracked changes in {directory}; review and commit them first")
+    allowed = set()
+    if allow_builder_change:
+        allowed.update({" M helix-update", "M  helix-update", "MM helix-update"})
+    if allow_download_change:
+        for path in distribution_files().values():
+            name = path.relative_to(ROOT).as_posix()
+            allowed.update(f"{status} {name}" for status in (" M", "M ", "MM", " D", "D ", "A ", "AM", "AD", "MD"))
+    if any(line not in allowed for line in changes):
+        raise RuntimeError(f"Unrelated tracked changes in {directory}; review and commit them first")
     local = run("git", "rev-parse", "HEAD", cwd=directory, capture=True)
     remote = run("git", "ls-remote", "--exit-code", "origin", "refs/heads/main", cwd=directory, capture=True).split()[0]
     if local != remote:
@@ -808,19 +814,19 @@ def sync_builder():
     """Publish only the local builder changes, never unrelated files."""
     if Path(__file__).resolve() != (ROOT / "helix-update").resolve():
         raise RuntimeError("Run the builder from ~/helix-build/helix-update")
-    synchronized_repo(ROOT, BUILDER_REPO, allow_builder_change=True)
+    synchronized_repo(ROOT, BUILDER_REPO, allow_builder_change=True, allow_download_change=True)
     run("git", "ls-files", "--error-unmatch", "helix-update", f".github/workflows/{WORKFLOW}", cwd=ROOT, capture=True)
     if run("git", "status", "--porcelain", "--", "helix-update", cwd=ROOT, capture=True):
         run("git", "add", "--", "helix-update", cwd=ROOT)
         run("git", "commit", "-m", f"Update Helix builder (configuration {CONFIG_REVISION})", "--", "helix-update", cwd=ROOT)
         run("git", "push", "origin", "main", cwd=ROOT)
-    return synchronized_repo(ROOT, BUILDER_REPO)
+    return synchronized_repo(ROOT, BUILDER_REPO, allow_download_change=True)
 
 
 def remote_preflight():
     if not shutil.which("gh"):
         raise RuntimeError("GitHub CLI (gh) is required for Windows/macOS builds")
-    local = synchronized_repo(ROOT, BUILDER_REPO)
+    local = synchronized_repo(ROOT, BUILDER_REPO, allow_download_change=True)
     remote = github_api("git/ref/heads/main")["object"]["sha"]
     if local != remote:
         raise RuntimeError("Local builder differs from GitHub main; synchronize it before building")
@@ -860,7 +866,7 @@ def download_remote(run_id, targets, upstream, work):
         path = work / name
         verify_archive(path, upstream, target)
         print(f"Verified: {name}", flush=True)
-        outputs.append((path, ROOT / name))
+        outputs.append((path, distribution_files()[target]))
     return outputs
 
 
@@ -960,24 +966,29 @@ def repack_archive(source, dest, upstream, target, config, work):
 
 
 def student_preflight():
-    synchronized_repo(ROOT, BUILDER_REPO)
-    if (ROOT / "downloads").is_symlink():
+    synchronized_repo(ROOT, BUILDER_REPO, allow_download_change=True)
+    downloads = ROOT / "downloads"
+    if downloads.is_symlink():
         raise RuntimeError("downloads must not be a symbolic link")
-    (ROOT / "downloads").mkdir(exist_ok=True)
+    downloads.mkdir(exist_ok=True)
     for path in distribution_files().values():
-        if (ROOT / "downloads" / path.name).is_symlink():
+        if path.is_symlink():
             raise RuntimeError(f"Download must not be a symbolic link: {path.name}")
 
 
 def distribution_files():
-    return {"linux": ARCHIVE, **{target: ROOT / name for target, name in REMOTE_ARCHIVES.items()}}
+    # Controller's only persistent archives. Native CI output still uses ARCHIVE
+    # in ROOT, as required by the existing workflow.
+    downloads = ROOT / "downloads"
+    return {"linux": downloads / "helix-linux-x86_64.tar.gz",
+            **{target: downloads / name for target, name in REMOTE_ARCHIVES.items()}}
 
 
 def pending_downloads():
+    # Compare against Git HEAD, including staged and untracked archive changes.
     return [path for path in distribution_files().values()
-            if not (ROOT / "downloads" / path.name).is_file()
-            or not path.is_file()
-            or not filecmp.cmp(path, ROOT / "downloads" / path.name, shallow=False)]
+            if run("git", "status", "--porcelain", "--untracked-files=all", "--",
+                   path.relative_to(ROOT).as_posix(), cwd=ROOT, capture=True)]
 
 
 def publish_downloads(upstream):
@@ -988,15 +999,7 @@ def publish_downloads(upstream):
     if not changed:
         print("Student downloads already published. No commit or push needed.", flush=True)
         return
-    with tempfile.TemporaryDirectory(prefix=".publish-", dir=ROOT) as tmp:
-        work = Path(tmp)
-        outputs = []
-        for path in changed:
-            staged = work / path.name
-            shutil.copy2(path, staged)
-            outputs.append((staged, ROOT / "downloads" / path.name))
-        publish_outputs(outputs, work)
-    paths = [f"downloads/{path.name}" for path in changed]
+    paths = [path.relative_to(ROOT).as_posix() for path in changed]
     run("git", "add", "--", *paths, cwd=ROOT)
     run("git", "commit", "-m", f"Update Helix downloads: {upstream[:8]}, configuration {CONFIG_REVISION}", "--", *paths, cwd=ROOT)
     run("git", "push", "origin", "main", cwd=ROOT)
@@ -1005,12 +1008,14 @@ def publish_downloads(upstream):
 
 def update_all(upstream, env, check=False):
     """Build stale platforms, refresh old profiles locally, then publish verified downloads."""
+    archives = distribution_files()
+    linux_archive = archives["linux"]
     revisions = {target: archive_revision(path, upstream, target)
-                 for target, path in distribution_files().items()}
+                 for target, path in archives.items()}
     linux_ready = native_ready(upstream)
     linux_needed = not (linux_ready and revisions["linux"] == CONFIG_REVISION)
     if not linux_needed:
-        print(f"Already built: {PACKAGE}", flush=True)
+        print(f"Already built: {linux_archive}", flush=True)
     elif revisions["linux"] is not None:
         print("Linux: refresh existing archive/package (no compilation)", flush=True)
     else:
@@ -1019,7 +1024,7 @@ def update_all(upstream, env, check=False):
     for target, name in REMOTE_ARCHIVES.items():
         revision = revisions[target]
         if revision == CONFIG_REVISION:
-            print(f"Already built: {ROOT / name}", flush=True)
+            print(f"Already built: {archives[target]}", flush=True)
         elif revision is not None:
             print(f"{name}: configuration {revision} -> {CONFIG_REVISION} (no compilation)", flush=True)
             repack.append(target)
@@ -1027,11 +1032,12 @@ def update_all(upstream, env, check=False):
             targets.append(target)
     if check:
         pending = pending_downloads()
-        print("Local downloads differ: " + ", ".join(p.name for p in pending) if pending else
-              "Local downloads match existing archives (remote publication not checked).")
+        print("Local downloads have uncommitted changes: " + ", ".join(p.name for p in pending) if pending else
+              "Local downloads match Git HEAD (remote publication not checked).")
         return
     sync_builder()
     student_preflight()
+    run_id = None
     if linux_needed or targets or repack:
         builder_commit = remote_preflight() if targets else None
         ROOT.mkdir(parents=True, exist_ok=True)
@@ -1045,37 +1051,36 @@ def update_all(upstream, env, check=False):
                         # Only the unpacked local copy is missing or stale.
                         local = work / "linux-extracted"
                         local.mkdir()
-                        with tarfile.open(ARCHIVE, "r:gz") as archive:
+                        with tarfile.open(linux_archive, "r:gz") as archive:
                             archive.extractall(local, filter="data")
                         outputs.append((local / "helix", PACKAGE))
                     else:
                         packed = work / ARCHIVE.name
-                        stage = repack_archive(ARCHIVE, packed, upstream, "linux", config, work)
-                        outputs.extend([(stage, PACKAGE), (packed, ARCHIVE)])
+                        stage = repack_archive(linux_archive, packed, upstream, "linux", config, work)
+                        outputs.extend([(stage, PACKAGE), (packed, linux_archive)])
                 else:
                     local = work / "linux"
                     local.mkdir()
                     build_native(upstream, env, output_dir=local, repair=True)
                     verify_archive(local / ARCHIVE.name, upstream, "linux")
-                    outputs.extend([(local / PACKAGE.name, PACKAGE), (local / ARCHIVE.name, ARCHIVE)])
+                    outputs.extend([(local / PACKAGE.name, PACKAGE), (local / ARCHIVE.name, linux_archive)])
             for target in repack:
-                path = ROOT / REMOTE_ARCHIVES[target]
+                path = archives[target]
                 packed = work / path.name
                 repack_archive(path, packed, upstream, target, config, work)
                 outputs.append((packed, path))
-            run_id = None
             if targets:
                 run_id = request_remote(upstream, targets, builder_commit)
                 remote = work / "remote"
                 remote.mkdir()
                 outputs.extend(download_remote(run_id, targets, upstream, remote))
             publish_outputs(outputs, work)
-            print("All three distributions are ready in ~/helix-build.", flush=True)
-            if run_id is not None:
-                delete_remote_artifacts(run_id, targets)
+            print(f"All three distributions are ready in {ROOT / 'downloads'}.", flush=True)
     else:
         print("All three distributions are up to date. No compilation or GitHub Actions run needed.")
     publish_downloads(upstream)
+    if run_id is not None:
+        delete_remote_artifacts(run_id, targets)
     print("Existing installation unchanged.")
 
 
