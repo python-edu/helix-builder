@@ -1,6 +1,6 @@
 # Helix for scientific and engineering work
 
-This repository provides a ready-to-use configuration of the [Helix editor](https://helix-editor.com/) for students taking courses in Python, scientific computing, engineering and geoinformatics. The installation archives include Helix, the course configuration, 49 Tree-sitter grammars and support for Jedi and Ruff.
+This repository provides a ready-to-use configuration of the [Helix editor](https://helix-editor.com/) for students taking courses in Python, scientific computing, engineering and geoinformatics. The installation archives include Helix, the course configuration, 49 Tree-sitter grammars and support for ty and Ruff.
 
 ## Download
 
@@ -8,9 +8,9 @@ Choose the archive for your operating system:
 
 | Operating system | Architecture | Download |
 | --- | --- | --- |
-| Linux | x86-64 | [helix-linux-x86_64.tar.gz](downloads/helix-linux-x86_64.tar.gz?raw=true) |
-| Windows | x86-64 | [helix-windows-x86_64.zip](downloads/helix-windows-x86_64.zip?raw=true) |
-| macOS | Intel and Apple Silicon | [helix-macos.tar.gz](downloads/helix-macos.tar.gz?raw=true) |
+| Linux | x86-64 | [helix-linux-x86_64.tar.gz](https://raw.githubusercontent.com/python-edu/helix-builder/main/downloads/helix-linux-x86_64.tar.gz) |
+| Windows | x86-64 | [helix-windows-x86_64.zip](https://raw.githubusercontent.com/python-edu/helix-builder/main/downloads/helix-windows-x86_64.zip) |
+| macOS | Intel and Apple Silicon | [helix-macos.tar.gz](https://raw.githubusercontent.com/python-edu/helix-builder/main/downloads/helix-macos.tar.gz) |
 
 ## Installation
 
@@ -47,7 +47,7 @@ The installer installs for the current user by default unless an existing global
 With Python and pipx already installed, run:
 
 ```text
-pipx install jedi-language-server
+pipx install ty
 pipx install ruff
 ```
 
@@ -57,7 +57,7 @@ If these commands are not available in a new terminal, check your pipx and PATH 
 hx --health python
 ```
 
-Jedi provides code completion, function signatures, documentation and navigation. Ruff provides diagnostics, linting and formatting.
+ty provides code completion, function signatures, documentation, navigation and diagnostics. Ruff provides linting, safe fixes and formatting.
 
 ## Using the editor
 
